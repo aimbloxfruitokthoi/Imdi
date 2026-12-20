@@ -12,31 +12,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Theos (skip SDK download)
-        uses: Randomblock1/theos-action@v1
-        with:
-          theos-dir: 'theos'
-          theos-src: 'https://github.com/theos/theos'
-          # 关键：不传 theos-sdks，或传空值让 action 跳过 SDK 下载
-          theos-sdks: ''
-
-      - name: Download SDK manually
+      - name: Setup Theos & SDK
         run: |
-          export THEOS=$GITHUB_WORKSPACE/theos
-          mkdir -p "$THEOS/sdks"
-          cd "$THEOS/sdks"
-          # 手动下载 theos/sdks 仓库的压缩包并解压
+          set -e
+          git clone --recursive --depth 1 https://github.com/theos/theos.git theos
+          mkdir -p theos/sdks
           curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o sdks.tar.gz
-          tar -xzf sdks.tar.gz --strip-components=1
+          tar -xzf sdks.tar.gz --strip-components=1 -C theos/sdks
           rm sdks.tar.gz
-          ls -la
+          echo "SDKs:"
+          ls -la theos/sdks
 
       - name: Prepare control & Makefile
         run: |
           if [ -f "control.txt" ] && [ ! -f "control" ]; then
             mv control.txt control
           fi
-
           if [ ! -f "Makefile" ]; then
             printf '%s\n' \
               'export TARGET = iphone:clang:latest:14.0' \
