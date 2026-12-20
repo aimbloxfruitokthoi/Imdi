@@ -133,6 +133,11 @@ typedef void (^FillDone)(NSDictionary *);
 static void FillLayersAsync(id engine, id image, unsigned long long srcNum, long long srcType, BOOL clear, double gap, FillDone fin);
 static void FillVideoAsync(id engine, id asset, unsigned long long srcNum, float vol, BOOL multi, double gap, FillDone fin);
 static void ArmDone(NSDictionary *r);
+static void RecentSave(UIImage *im);
+// Công tắc "chọn 1 ảnh là thay hết layer" (mặc định bật) + danh sách layer người dùng muốn giữ nguyên
+static BOOL AutoAllOn(void) { NSUserDefaults *d = [NSUserDefaults standardUserDefaults]; return [d objectForKey:@"hp.autoall"] ? [d boolForKey:@"hp.autoall"] : YES; }
+static NSSet *UserSkipSet(void) { NSArray *a = [[NSUserDefaults standardUserDefaults] arrayForKey:@"hp.skiplayers"]; return a.count ? [NSSet setWithArray:a] : nil; }
+static NSString *SkipLayersText(void) { NSArray *a = [[NSUserDefaults standardUserDefaults] arrayForKey:@"hp.skiplayers"]; return a.count ? [@"Đang giữ nguyên: lớp " stringByAppendingString:[[a valueForKey:@"stringValue"] componentsJoinedByString:@", "]] : @"Chưa chọn lớp nào · chạm để chọn"; }
 
 #pragma mark history
 static NSMutableArray *gHist;
@@ -364,7 +369,7 @@ static void QuickToast(NSString *msg);
 static id h_setup(id self, SEL _cmd, id image, unsigned long long num, long long type, BOOL clear) {
     id ret = ((SetupFn)o_setup)(self, _cmd, image, num, type, clear);
     if (!gArm || gFilling || ![image isKindOfClass:[UIImage class]]) return ret;
-    gFilling = YES; gArm = NO; UIImage *im0 = image;
+    gFilling = YES; gArm = NO; UIImage *im0 = image; if (!gBulk) RecentSave(im0);
     // thay từng layer một (có nghỉ giữa các layer) để engine kịp nạp, thay cùng lúc dễ làm hình bị lỗi
     FillLayersAsync(self, image, num, type, clear, gBulk ? 0.008 : 0.03, ^(NSDictionary *r) {
         gFilling = NO;
@@ -829,6 +834,7 @@ static void FillLayersAsync(id engine, id image, unsigned long long srcNum, long
         Log([NSString stringWithFormat:@"[fill] layer=%llu type=%d class=%d", ln + 1, ty, c]);
         if (ln == srcNum) { [done addObject:@(ln + 1)]; continue; }
         if (gPinSkip && [gPinSkip containsObject:@(ln + 1)]) continue;
+        { NSSet *us = UserSkipSet(); if (us && [us containsObject:@(ln + 1)]) { Log([NSString stringWithFormat:@"[fill] giữ nguyên lớp %llu (người dùng chọn)", ln + 1]); continue; } }
         if (c == 0) { empty++; continue; }
         if (c == 1) { d3++; continue; }
         if (c == 2 && (ty == 9 || NDIsSolid(L))) { other++; Log([NSString stringWithFormat:@"[fill] bỏ qua lớp màu %llu", ln + 1]); continue; }
@@ -1163,6 +1169,9 @@ static void BulkPrepare(NSArray *imgs);
 static void StartReplace(void);
 static void ScanBegin(void);
 static void LibImportPack(void);
+static void RecentOpen(void);
+static void SkipLayersAsk(void);
+static void LibBackup(void);
 static void LibOpen(void); static void LibSingleSet(NSMutableDictionary *set);
 static void LibSingleOpen(void);
 static void LibOpenKind(int k);
@@ -2371,10 +2380,14 @@ static NSArray *NDMainSections(void) {
             NDT(@"qrcode", @"Nhập QR", NO, NO, ^{ BulkBegin(); }), NDT(@"photo.on.rectangle.angled", @"Thay media", NO, NO, ^{ StartReplace(); }),
             NDT(@"qrcode.viewfinder", @"Nhập 1 code", NO, NO, ^{ LibSingleOpen(); }), NDT(@"doc.text.magnifyingglass", @"Nhật ký", NO, NO, ^{ ShowLogGlass(); }),
             NDG(@"Né lớp 3D (không dừng chờ)", NDSkip3D(), ^(BOOL on) { [UD() setBool:on forKey:@"hp.skip3d"]; }),
+            NDG(@"Chọn 1 ảnh là thay hết layer", AutoAllOn(), ^(BOOL on) { [UD() setBool:on forKey:@"hp.autoall"]; }),
+            NDR(@"Layer giữ nguyên", SkipLayersText(), 0, NO, NO, nil, ^{ SkipLayersAsk(); }),
+            NDR(@"Ảnh gần đây", @"Dùng lại ảnh đã chọn trước đó", 0, NO, NO, nil, ^{ RecentOpen(); }),
             @{@"k": @"text", @"t": @"Lớp rỗng, lớp màu, lớp chữ, lớp video và lớp 3D được né khi nhập ảnh."}]}];
         case 1: return @[@{@"t": @"Thư viện code", @"items": @[
             NDT(@"books.vertical.fill", @"Thư viện", NO, NO, ^{ LibOpenKind(0); }), NDT(@"sparkles", @"Code lẻ", NO, NO, ^{ LibOpenKind(1); }),
-            NDR(@"Nhập gói .vscb", @"Mở file gói code đã chia sẻ", 0, NO, NO, nil, ^{ LibImportPack(); })]}];
+            NDR(@"Nhập gói (.vscb / .vspack / sao lưu)", @"Mở file gói code đã chia sẻ", 0, NO, NO, nil, ^{ LibImportPack(); }),
+            NDR(@"Sao lưu toàn bộ thư viện", @"Gom cả Thư viện và Code lẻ vào 1 file", 0, NO, NO, nil, ^{ LibBackup(); })]}];
         case 2: return NDSettingsSections(NO);
         case 4: return NDKeySections();
         case 5: return @[@{@"t": @"Nhập bóng cube", @"items": @[
@@ -3964,10 +3977,62 @@ static void LibExport(NSDictionary *set) {
     if (av.popoverPresentationController) { av.popoverPresentationController.sourceView = t.view; av.popoverPresentationController.sourceRect = CGRectMake(t.view.bounds.size.width / 2, t.view.bounds.size.height / 2, 1, 1); }
     [t presentViewController:av animated:YES completion:nil];
 }
+// Gói .vspack (JSON): codes + embeddedPresets (base64 vsdata) + ovls/embeddedOVLFiles (ảnh overlay) -> đổi sang dạng gói VSCB của tool
+static NSData *VsB64(id v) { return [v isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:v options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil; }
+static NSDictionary *VspackToVscb(NSDictionary *jj) {
+    NSArray *codes = jj[@"codes"]; NSDictionary *emb = jj[@"embeddedPresets"];
+    if (![codes isKindOfClass:[NSArray class]] || ![emb isKindOfClass:[NSDictionary class]]) return nil;
+    NSMutableArray *okCodes = [NSMutableArray array]; NSMutableDictionary *pre = [NSMutableDictionary dictionary], *pins = [NSMutableDictionary dictionary];
+    for (NSString *c in codes) {
+        if (![c isKindOfClass:[NSString class]] || !c.length) continue;
+        [okCodes addObject:c];
+        NSDictionary *e = emb[c]; NSData *pd = [e isKindOfClass:[NSDictionary class]] ? VsB64(e[@"b64"]) : nil;
+        if (pd.length) pre[c] = pd;
+    }
+    NSDictionary *files = [jj[@"embeddedOVLFiles"] isKindOfClass:[NSDictionary class]] ? jj[@"embeddedOVLFiles"] : @{};
+    NSUInteger nOvl = 0;
+    for (NSDictionary *o in ([jj[@"ovls"] isKindOfClass:[NSArray class]] ? jj[@"ovls"] : @[])) {
+        if (![o isKindOfClass:[NSDictionary class]]) continue;
+        NSString *spec = [NSString stringWithFormat:@"_%@", o[@"codeSpec"] ?: @""], *code = nil;
+        for (NSString *c in okCodes) if ([c hasSuffix:spec]) { code = c; break; }
+        NSData *img = VsB64(files[o[@"file"] ?: @""]); NSInteger ly = [o[@"layerSpec"] integerValue];
+        if (!code || !img.length || ly < 1) continue;
+        NSMutableArray *arr = pins[code] ?: [NSMutableArray array]; pins[code] = arr;
+        NSMutableDictionary *hit = nil; for (NSMutableDictionary *p in arr) if ([p[@"layer"] integerValue] == ly) { hit = p; break; }
+        if (hit) [hit[@"imgs"] addObject:img]; else [arr addObject:[@{@"layer": @(ly), @"kind": @"ovl", @"imgs": [NSMutableArray arrayWithObject:img]} mutableCopy]];
+        nOvl++;
+    }
+    Log([NSString stringWithFormat:@"[vspack] '%@': %lu code, %lu preset, %lu ảnh overlay, bỏ qua %lu lớp chữ", jj[@"name"] ?: @"?", (unsigned long)okCodes.count, (unsigned long)pre.count, (unsigned long)nOvl, (unsigned long)[jj[@"texts"] count]]);
+    if (!okCodes.count) return nil;
+    return @{@"magic": @"VSCB", @"name": [jj[@"name"] isKindOfClass:[NSString class]] ? jj[@"name"] : @"Gói", @"codes": okCodes, @"qr": @{}, @"presets": pre, @"pins": pins};
+}
 static void LibImportPackData(NSData *data) {
-    id j = data.length ? [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil] : nil;
+    id j = (data.length && ((const unsigned char *)data.bytes)[0] != '{') ? [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:nil error:nil] : nil;   // file bắt đầu bằng { là JSON
+    if (!j && data.length) {   // không phải plist: thử JSON {"name":..., "codes":[...]}
+        id jj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([jj isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *cv = jj[@"embeddedPresets"] ? VspackToVscb(jj) : nil;   // .vspack đầy đủ (kèm preset + ảnh overlay)
+            if (cv) j = cv;
+            else if ([jj[@"codes"] isKindOfClass:[NSArray class]]) j = @{@"magic": @"VSCB", @"name": jj[@"name"] ?: @"Gói", @"codes": jj[@"codes"]};
+        }
+    }
+    if (data.length >= 2 && !j && ((const unsigned char *)data.bytes)[0] == 'P' && ((const unsigned char *)data.bytes)[1] == 'K') {
+        [[NDUI shared] popupIcon:@"exclamationmark" title:@"Gói dạng nén (zip)" big:nil caption:nil lines:@[@"Tool chưa đọc được gói .vspack dạng nén. Hãy gửi file mẫu cho người viết tool để thêm."]]; return;
+    }
+    if ([j isKindOfClass:[NSDictionary class]] && [j[@"magic"] isEqual:@"VSCBALL"] && [j[@"packs"] isKindOfClass:[NSArray class]]) {   // file sao lưu nhiều bộ
+        int keepKind = gLibKind; NSUInteger n = 0;
+        for (NSDictionary *pk in j[@"packs"]) {
+            if (![pk isKindOfClass:[NSDictionary class]]) continue;
+            NSData *pd = [NSPropertyListSerialization dataWithPropertyList:pk format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+            if (!pd.length) continue;
+            gLibKind = [pk[@"kind"] intValue] ? 1 : 0; gLib = nil; LibImportPackData(pd); n++;
+        }
+        gLibKind = keepKind; gLib = nil; LibLoad();
+        QuickToast([NSString stringWithFormat:@"Đã khôi phục %lu bộ từ file sao lưu", (unsigned long)n]); return;
+    }
+    if ([j isKindOfClass:[NSDictionary class]] && [j[@"magic"] isEqual:@"VSPACK"]) { NSMutableDictionary *m = [j mutableCopy]; m[@"magic"] = @"VSCB"; j = m; }
     if (![j isKindOfClass:[NSDictionary class]] || ![j[@"magic"] isEqual:@"VSCB"] || ![j[@"codes"] isKindOfClass:[NSArray class]]) {
-        [[NDUI shared] popupIcon:@"exclamationmark" title:@"Không phải gói .vscb" big:nil caption:nil lines:@[@"File này không đọc được. Hãy chọn đúng file gói."]]; return;
+        [[NDUI shared] popupIcon:@"exclamationmark" title:@"Không đọc được gói" big:nil caption:nil lines:@[@"File này không phải gói .vscb / .vspack mà tool hiểu. Nếu là .vspack, hãy gửi file mẫu để thêm hỗ trợ."]]; return;
     }
     LibLoad();
     NSArray *codes = j[@"codes"]; NSDictionary *qr = j[@"qr"], *pre = j[@"presets"], *pin = j[@"pins"];
@@ -4234,6 +4299,154 @@ static void StartReplace(void) {
         if (!backAt) backAt = CFAbsoluteTimeGetCurrent();
         return CFAbsoluteTimeGetCurrent() - backAt > 4.0;
     }, 90.0, ^(BOOL ok) { if (gArm && !gFilling && sess == gArmSession) { gArm = NO; SetProg(nil); } });
+}
+
+#pragma mark - Nhập ảnh bằng bảng của app: 1 lần chọn là thay hết layer
+// Khi người dùng tự bấm chọn ảnh ở màn Multi-Layer (không phải do tool đang chạy hàng loạt), tự bật chế độ "thay hết layer"
+// để ảnh vừa chọn được đưa vào tất cả layer ảnh, không chỉ layer đang giữ. Đóng bảng chọn mà không chọn thì tắt lại.
+static IMP o_pickNew, o_showPh;
+static void ArmFromUserPick(void) {
+    if (!AutoAllOn() || gBulk || gArm || gFilling || gCapturing || !gSetupHooked) return;
+    gArm = YES; gCapCB = nil; NSInteger sess = ++gArmSession;
+    Log(@"[pick] người dùng mở bảng chọn ảnh -> sẽ thay hết layer");
+    __block BOOL seenPicker = NO; __block CFAbsoluteTime backAt = 0;
+    WaitFor(^BOOL{
+        if (!gArm || gFilling || sess != gArmSession) return YES;
+        UIViewController *w2 = FindWiz(), *t = TopVC();
+        if (!w2) return YES;
+        if (t != w2) { seenPicker = YES; backAt = 0; return NO; }
+        if (!seenPicker) return NO;
+        if (!backAt) backAt = CFAbsoluteTimeGetCurrent();
+        return CFAbsoluteTimeGetCurrent() - backAt > 4.0;
+    }, 90.0, ^(BOOL ok) { if (gArm && !gFilling && sess == gArmSession) { gArm = NO; } });
+}
+static void h_pickNew(id self, SEL _cmd) { ArmFromUserPick(); ((void (*)(id, SEL))o_pickNew)(self, _cmd); }
+static void h_showPh(id self, SEL _cmd) { ArmFromUserPick(); ((void (*)(id, SEL))o_showPh)(self, _cmd); }
+static void InstallPickHooks(void) {
+    static BOOL done; static int tries;
+    if (done) return;
+    Class c = NSClassFromString(@"MultiLayerWizEffectVC");
+    if (!c) { if (++tries < 15) After(2.0, ^{ InstallPickHooks(); }); return; }
+    SEL a = NSSelectorFromString(@"pickNewContent"), b = NSSelectorFromString(@"showPhotoPicker");
+    Method ma = class_getInstanceMethod(c, a), mb = class_getInstanceMethod(c, b);
+    if (ma && method_getNumberOfArguments(ma) == 2 && !o_pickNew) { o_pickNew = method_getImplementation(ma); class_replaceMethod(c, a, (IMP)h_pickNew, method_getTypeEncoding(ma)); }
+    if (mb && method_getNumberOfArguments(mb) == 2 && !o_showPh) { o_showPh = method_getImplementation(mb); class_replaceMethod(c, b, (IMP)h_showPh, method_getTypeEncoding(mb)); }
+    done = (o_pickNew || o_showPh);
+    Log([NSString stringWithFormat:@"[hook] bảng chọn ảnh: pickNewContent=%d showPhotoPicker=%d", o_pickNew != NULL, o_showPh != NULL]);
+}
+
+#pragma mark - Layer giữ nguyên · ảnh gần đây · sao lưu thư viện
+static void SkipLayersAsk(void) {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Layer giữ nguyên" message:@"Nhập số layer không muốn bị thay ảnh, cách nhau bằng dấu phẩy. Ví dụ: 1,3\nĐể trống để thay tất cả." preferredStyle:UIAlertControllerStyleAlert];
+    ac.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    NSArray *cur = [UD() arrayForKey:@"hp.skiplayers"];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = [[cur valueForKey:@"stringValue"] componentsJoinedByString:@","]; tf.placeholder = @"VD: 1,3"; tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation; tf.clearButtonMode = UITextFieldViewModeWhileEditing; }];
+    __weak UIAlertController *wac = ac;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *txt = wac.textFields.firstObject.text ?: @"";
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSString *p in [txt componentsSeparatedByCharactersInSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]]) {
+            if (p.length && p.integerValue > 0 && ![out containsObject:@(p.integerValue)]) [out addObject:@(p.integerValue)];
+        }
+        if (out.count) [UD() setObject:out forKey:@"hp.skiplayers"]; else [UD() removeObjectForKey:@"hp.skiplayers"];
+        QuickToast(out.count ? SkipLayersText() : @"Đã bỏ chọn, thay tất cả layer");
+    }]];
+    NDShowAlert(ac);
+}
+
+static NSString *RecentDir(void) {
+    NSString *d = [ImgDir() stringByAppendingPathComponent:@"recent"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    return d;
+}
+static void RecentSave(UIImage *im) {
+    if (!im) return;
+    @try {
+        NSData *jd = UIImageJPEGRepresentation(im, 0.85); if (!jd.length) return;
+        NSString *dir = RecentDir();
+        NSString *name = [NSString stringWithFormat:@"r_%013.0f.jpg", [[NSDate date] timeIntervalSince1970] * 1000];
+        [jd writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
+        NSArray *files = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSInteger i = 0; i + 12 < (NSInteger)files.count; i++) [[NSFileManager defaultManager] removeItemAtPath:[dir stringByAppendingPathComponent:files[i]] error:nil];
+    } @catch (NSException *e) { Log([NSString stringWithFormat:@"[recent] lỗi lưu: %@", e]); }
+}
+static void RecentUse(UIImage *im) {
+    UIViewController *wiz = FindWiz();
+    if (!wiz) { QuickToast(@"Mở Multi-Layer rồi thử lại"); return; }
+    id eng = FindEngine(wiz);
+    if (!eng || !o_setup) { QuickToast(@"Chưa thay được: không thấy engine của app"); return; }
+    FillLayersAsync(eng, im, ULLONG_MAX, 0, NO, 0.03, ^(NSDictionary *r) { Log([NSString stringWithFormat:@"[recent] %@", r]); ArmDone(r); });
+}
+static void RecentOpen(void) {
+    if (!NDKeyGate()) return;
+    NSString *dir = RecentDir();
+    NSArray *files = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    if (!files.count) { QuickToast(@"Chưa có ảnh nào gần đây"); return; }
+    UIViewController *top = TopVC(); if (!top) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Ảnh gần đây" message:@"Chọn ảnh để đưa vào Scene hiện tại" preferredStyle:UIAlertControllerStyleActionSheet];
+    ac.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"dd/MM HH:mm";
+    NSUInteger shown = 0;
+    for (NSString *f in [files reverseObjectEnumerator]) {
+        if (shown >= 8) break;
+        NSString *path = [dir stringByAppendingPathComponent:f];
+        UIImage *im = [UIImage imageWithContentsOfFile:path]; if (!im) continue;
+        double ms = [[[f stringByDeletingPathExtension] substringFromIndex:2] doubleValue];
+        NSString *title = [NSString stringWithFormat:@"%@ · %dx%d", [df stringFromDate:[NSDate dateWithTimeIntervalSince1970:ms / 1000]], (int)im.size.width, (int)im.size.height];
+        UIAlertAction *act = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) { RecentUse(im); }];
+        @try {
+            UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(34, 34)];
+            UIImage *th = [r imageWithActions:^(UIGraphicsImageRendererContext *c) { [im drawInRect:CGRectMake(0, 0, 34, 34)]; }];
+            [act setValue:[th imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal] forKey:@"image"];
+        } @catch (NSException *e) {}
+        [ac addAction:act]; shown++;
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Xóa danh sách" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        for (NSString *f in files) [[NSFileManager defaultManager] removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
+        QuickToast(@"Đã xóa ảnh gần đây");
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    if (ac.popoverPresentationController) { ac.popoverPresentationController.sourceView = top.view; ac.popoverPresentationController.sourceRect = CGRectMake(top.view.bounds.size.width / 2, top.view.bounds.size.height / 2, 1, 1); }
+    [top presentViewController:ac animated:YES completion:nil];
+}
+
+// Sao lưu toàn bộ thư viện (Thư viện + Code lẻ) vào 1 file .vscb
+static NSDictionary *LibPackDict(NSDictionary *set) {
+    NSArray *codes = set[@"codes"]; if (![codes isKindOfClass:[NSArray class]] || !codes.count) return nil;
+    NSMutableDictionary *qr = [NSMutableDictionary dictionary], *pre = [NSMutableDictionary dictionary], *pin = [NSMutableDictionary dictionary];
+    for (NSString *c in codes) {
+        NSData *q = [NSData dataWithContentsOfFile:ImgPath(c)]; if (q.length) qr[c] = q;
+        NSData *p = CacheGet(c); if (p.length) pre[c] = p;
+        NSMutableArray *pa = [NSMutableArray array];
+        for (NSDictionary *e in LibPinsOf(set, c)) {
+            NSMutableArray *ims = [NSMutableArray array];
+            for (NSString *f in PinFilesOf(e)) { NSData *im = [NSData dataWithContentsOfFile:PinPath(f)]; if (im.length) [ims addObject:im]; }
+            if (ims.count) [pa addObject:@{@"layer": e[@"layer"], @"kind": e[@"kind"] ?: @"ovl", @"imgs": ims}];
+        }
+        if (pa.count) pin[c] = pa;
+    }
+    return @{@"magic": @"VSCB", @"ver": @1, @"name": set[@"name"] ?: @"Gói", @"codes": codes, @"qr": qr, @"presets": pre, @"pins": pin};
+}
+static void LibBackup(void) {
+    if (!NDKeyGate()) return;
+    int keepKind = gLibKind; NSMutableArray *packs = [NSMutableArray array];
+    for (int k = 0; k < 2; k++) {
+        gLibKind = k; gLib = nil; LibLoad();
+        for (NSDictionary *set in [gLib copy]) { NSDictionary *pk = LibPackDict(set); if (pk) { NSMutableDictionary *m = [pk mutableCopy]; m[@"kind"] = @(k); [packs addObject:m]; } }
+    }
+    gLibKind = keepKind; gLib = nil; LibLoad();
+    if (!packs.count) { QuickToast(@"Thư viện đang trống, không có gì để sao lưu"); return; }
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:@{@"magic": @"VSCBALL", @"ver": @1, @"packs": packs} format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (!data.length) { QuickToast(@"Không tạo được file sao lưu"); return; }
+    NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"yyyyMMdd_HHmm";
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"huypham_backup_%@.vscb", [df stringFromDate:[NSDate date]]]];
+    [data writeToFile:path atomically:YES];
+    Log([NSString stringWithFormat:@"[lib] sao lưu %lu bộ, %lu KB", (unsigned long)packs.count, (unsigned long)data.length / 1024]);
+    UIViewController *t = TopVC(); if (!t) return;
+    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    if (av.popoverPresentationController) { av.popoverPresentationController.sourceView = t.view; av.popoverPresentationController.sourceRect = CGRectMake(t.view.bounds.size.width / 2, t.view.bounds.size.height / 2, 1, 1); }
+    [t presentViewController:av animated:YES completion:nil];
 }
 
 #pragma mark - Intro đen trắng · hoa rơi 3D
@@ -5016,7 +5229,7 @@ static void SysInfo(void) {
     Log([NSString stringWithFormat:@"[sys] iOS %@ | %@ %@ (%@) | %@", UIDevice.currentDevice.systemVersion, info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"], info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"], NSBundle.mainBundle.bundleIdentifier]);
 }
 static void InstallAll(int tryNo) {
-    @try { InstallQRRecorder(); InstallSetupHook(); } @catch (NSException *e) { Log([NSString stringWithFormat:@"[hook] lỗi: %@", e]); }
+    @try { InstallQRRecorder(); InstallSetupHook(); InstallPickHooks(); } @catch (NSException *e) { Log([NSString stringWithFormat:@"[hook] lỗi: %@", e]); }
     // class có thể nạp muộn: thử lại vài lần đến khi đủ hook
     BOOL ok = gSetupHooked && o_read && o_imp && o_start && o_new;
     if (!ok && tryNo < 12) After(0.5, ^{ InstallAll(tryNo + 1); });
