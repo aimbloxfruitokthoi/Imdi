@@ -12,28 +12,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Theos
+      - name: Setup Theos (skip SDK download)
         uses: Randomblock1/theos-action@v1
         with:
           theos-dir: 'theos'
           theos-src: 'https://github.com/theos/theos'
-          theos-sdks: 'https://github.com/theos/sdks'
-          theos-sdks-branch: 'master'
+          # 关键：不传 theos-sdks，或传空值让 action 跳过 SDK 下载
+          theos-sdks: ''
 
-      - name: Prepare files & SDK
+      - name: Download SDK manually
         run: |
           export THEOS=$GITHUB_WORKSPACE/theos
-          export PATH=$THEOS/bin:$PATH
+          mkdir -p "$THEOS/sdks"
+          cd "$THEOS/sdks"
+          # 手动下载 theos/sdks 仓库的压缩包并解压
+          curl -L https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o sdks.tar.gz
+          tar -xzf sdks.tar.gz --strip-components=1
+          rm sdks.tar.gz
+          ls -la
 
-          if [ ! -d "$THEOS/sdks" ] || [ -z "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
-            echo "SDK empty -> downloading..."
-            mkdir -p "$THEOS/sdks"
-            git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
-            cp -r /tmp/sdks/*.sdk "$THEOS/sdks/" 2>/dev/null || true
-            rm -rf /tmp/sdks
-          fi
-          ls -la "$THEOS/sdks"
-
+      - name: Prepare control & Makefile
+        run: |
           if [ -f "control.txt" ] && [ ! -f "control" ]; then
             mv control.txt control
           fi
