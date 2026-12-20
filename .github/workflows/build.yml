@@ -1,15 +1,74 @@
-- name: Setup Theos
-  uses: Randomblock1/theos-action@v1
-  with:
-    theos-dir: 'theos'
-    theos-src: 'https://github.com/theos/theos'
-    theos-sdks: 'https://github.com/theos/sdks'
-    theos-sdks-branch: 'master'
+name: Build Tweak
 
-- name: Verify SDK
-  run: |
-    ls -la theos/sdks/
-    # Nếu thư mục trống, tải thủ công
-    if [ ! -d "theos/sdks/iPhoneOS.sdk" ] && [ -z "$(ls -A theos/sdks 2>/dev/null)" ]; then
-      git clone --depth 1 https://github.com/theos/sdks.git theos/sdks
-    fi
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-dir: 'theos'
+          theos-src: 'https://github.com/theos/theos'
+          theos-sdks: 'https://github.com/theos/sdks'
+          theos-sdks-branch: 'master'
+
+      - name: Ensure SDK & Control & Makefile
+        run: |
+          export THEOS=$GITHUB_WORKSPACE/theos
+          export PATH=$THEOS/bin:$PATH
+
+          # 1. Đảm bảo có SDK
+          if [ ! -d "$THEOS/sdks" ] || [ -z "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
+            echo "SDK trống -> tải thủ công..."
+            mkdir -p "$THEOS/sdks"
+            git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+            cp -r /tmp/sdks/*.sdk "$THEOS/sdks/" 2>/dev/null || true
+            rm -rf /tmp/sdks
+          fi
+          ls -la "$THEOS/sdks"
+
+          # 2. Đổi control.txt -> control nếu cần
+          if [ -f "control.txt" ] && [ ! -f "control" ]; then
+            mv control.txt control
+          fi
+
+          # 3. Tạo Makefile nếu chưa có
+          if [ ! -f "Makefile" ]; then
+            cat > Makefile << 'EOF'
+export TARGET = iphone:clang:latest:14.0
+export ARCHS = arm64 arm64e
+export THEOS_PACKAGE_SCHEME = rootless
+
+TWEAK_NAME = HuyPhamTool
+HuyPhamTool_FILES = Tweak.m
+HuyPhamTool_FRAMEWORKS = UIKit Foundation AudioToolbox CoreMotion PhotosUI AVFoundation CoreImage CoreText ImageIO CoreMedia Security
+
+include $(THEOS)/makefiles/common.mk
+include $(THEOS_MAKE_PATH)/tweak.mk
+EOF
+          fi
+
+          # 4. Đảm bảo plist đúng tên (nếu có huypham.plist thì thêm vào Makefile)
+          if [ -f "huypham.plist" ] && ! grep -q "HuyPhamTool_FILES" Makefile; then
+            echo "HuyPhamTool_FILES += huypham.plist" >> Makefile
+          fi
+
+      - name: Build Package
+        run: |
+          export THEOS=$GITHUB_WORKSPACE/theos
+          export PATH=$THEOS/bin:$PATH
+          make clean package FINALPACKAGE=1
+
+      - name: Upload Deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: HuyPhamTool-deb
+          path: packages/*.deb
