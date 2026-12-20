@@ -1,31 +1,15 @@
-name: Build Tweak
+- name: Setup Theos
+  uses: Randomblock1/theos-action@v1
+  with:
+    theos-dir: 'theos'
+    theos-src: 'https://github.com/theos/theos'
+    theos-sdks: 'https://github.com/theos/sdks'
+    theos-sdks-branch: 'master'
 
-on:
-  push:
-    branches: [ main, master ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Theos
-        uses: Randomblock1/theos-action@v1
-        with:
-          theos-dir: 'theos'
-          theos-sdks: 'https://github.com/theos/sdks'
-          theos-sdks-branch: 'master'
-
-      - name: Build Package
-        run: |
-          export THEOS=$GITHUB_WORKSPACE/theos
-          export PATH=$THEOS/bin:$PATH
-          make clean package FINALPACKAGE=1
-
-      - name: Upload Deb
-        uses: actions/upload-artifact@v4
-        with:
-          name: HuyPhamTool-deb
-          path: packages/*.deb
+- name: Verify SDK
+  run: |
+    ls -la theos/sdks/
+    # Nếu thư mục trống, tải thủ công
+    if [ ! -d "theos/sdks/iPhoneOS.sdk" ] && [ -z "$(ls -A theos/sdks 2>/dev/null)" ]; then
+      git clone --depth 1 https://github.com/theos/sdks.git theos/sdks
+    fi
